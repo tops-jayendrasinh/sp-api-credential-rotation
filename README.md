@@ -7,26 +7,47 @@ current value in AWS Secrets Manager for other services to read.
 Amazon requires the LWA **client secret** to be rotated every **180 days**. This
 service does it automatically and unattended, so no human has to remember.
 
----
+## Two ways to use it
+
+Yes, this **is** a microservice: it owns one responsibility (rotate one app's
+client secret), deploys as its own SAM stack, and talks to the outside world only
+through SQS (in) and Secrets Manager (out). That gives you two ways to adopt it:
+
+1. **Standalone (use this repo as a template).** Click *Use this template* (or
+   fork/clone), fill in your `Stage`/`region`/`AlertEmail`, and deploy the stack
+   on its own. This is the fastest path if you just need rotation handled and
+   have no existing service tree to fit it into.
+
+2. **As a microservice alongside your existing services.** Vendor it into your
+   monorepo (or deploy it beside your other stacks) and let your apps read the
+   rotated secret from Secrets Manager. It shares no runtime with your other
+   services — the only contract is the secret name and the SQS subscription. See
+   [Embedding this service in another repository](#embedding-this-service-in-another-repository)
+   for the CI/CD wiring.
+
+Either way the operational model is identical; only where the stack lives
+differs.
 
 ## What it does
 
 Amazon's rotation is an asynchronous, two-phase conversation over a single SQS
 queue:
 
-```
-                          ┌──────────────────────────── AWS ────────────────────────────┐
-   Amazon SP-API          │                                                              │
-       │                  │   ClientSecretRotationQueue          Secrets Manager         │
-       │  1. EXPIRY  ─────────────►  (standard SQS)                sp-api/{stage}/         │
-       │                  │            │                           lwa-credentials        │
-       │                  │            ▼                                                   │
-       │            RotateClientSecretFunction                                            │
-       │  ◄──── 2. rotateApplicationClientSecret                                          │
-       │                  │            │                                                   │
-       │  3. NEW_SECRET ──────────►    │  stage AWSPENDING → verify → promote AWSCURRENT   │
-       │                  │            └──────────────────────────►                       │
-                          └──────────────────────────────────────────────────────────────┘
+```mermaid
+sequenceDiagram
+    participant A as Amazon SP-API
+    participant Q as ClientSecretRotationQueue<br/>(standard SQS)
+    participant L as RotateClientSecretFunction
+    participant S as Secrets Manager<br/>sp-api/{stage}/lwa-credentials
+
+    A->>Q: 1. EXPIRY notification
+    Q->>L: deliver
+    L->>A: rotateApplicationClientSecret
+    A->>Q: 2. NEW_SECRET notification
+    Q->>L: deliver
+    L->>S: stage new value as AWSPENDING
+    L->>A: verify (token exchange)
+    L->>S: promote AWSPENDING → AWSCURRENT<br/>(old → AWSPREVIOUS)
 ```
 
 1. **EXPIRY notification** — Amazon warns us ahead of the deadline. The Lambda
@@ -38,84 +59,6 @@ queue:
 
 Because consumers only ever read `AWSCURRENT`, and it is not moved until the new
 secret is proven to work, **there is no outage window**.
-
----
-
-## Why a single queue
-
-Amazon delivers **both** notification types (`EXPIRY` and `NEW_SECRET`) to a
-**single subscribed destination**. Using one queue with a Lambda that dispatches
-on `notificationType` keeps the whole two-phase rotation state machine in one
-place. Splitting into two queues would force two destinations, two
-subscriptions, and two Lambdas for one logical workflow — more moving parts, no
-benefit.
-
-## Why the DLQ exists (and our reliability backstop)
-
-The queue has a **dead-letter queue**. If the Lambda fails to process a
-notification `maxReceiveCount` times — for example, a newly rotated secret fails
-verification — the message lands in the DLQ instead of being retried forever or
-silently dropped. A CloudWatch alarm on DLQ depth then pages a human.
-
-We deliberately **do not** run a scheduled "safety-net" that polls for a missed
-rotation. That would guard against a lost notification — but SP-API → SQS
-delivery is reliable AWS-to-AWS delivery, and Amazon **also emails multiple
-advance reminders** before the 180-day deadline. So our backstop is layered:
-
-| Failure | Caught by |
-|---|---|
-| Notification processed but failed (e.g. verify failure) | **DLQ + DLQ alarm** |
-| Lambda raised an unexpected error | **Lambda error alarm** |
-| Notification never arrived at all (very unlikely) | **Amazon's reminder emails** (human tier) |
-
-**Accepted residual risk:** if a notification were ever lost *and* every Amazon
-reminder email ignored, a rotation could be missed. Given the layered backstop,
-that is an accepted risk, not an ignored one.
-
----
-
-## One app per deployment (and how agencies use it)
-
-An Amazon selling **business registers one SP-API application** = one
-`client_id` + one client secret. Many of its selling accounts and marketplaces
-can authorize that same app, but the only thing that rotates is **the app's
-client secret**. So the natural unit is **one app**, and **one deployment of
-this service manages one app**.
-
-**Agencies** fall into two cases, both of which stay "one app per deployment":
-
-- **Agency owns one public/solution-provider app** that all its clients
-  authorize → deploy this service **once**; a single rotation propagates to
-  every client automatically (they share one secret).
-- **Each client has its own app** → deploy **one instance per app** (typically
-  one per client/environment), each with its own secret and its own queue.
-
-There is intentionally no multi-app mode — running multiple apps in one account
-just means deploying the stack more than once (different `Stage`/`stack_name`).
-
----
-
-## The secret
-
-- **Name:** `sp-api/{stage}/lwa-credentials` (e.g. `sp-api/prod/lwa-credentials`)
-- **Shape:**
-  ```json
-  {
-    "client_id": "amzn1.application-oa2-client...",
-    "client_secret": "amzn1.oa2-cs.v1...",
-    "refresh_token": "Atzr|..."
-  }
-  ```
-- Only `client_secret` is rotated; `client_id` and `refresh_token` are carried
-  through unchanged (the refresh token is bound to the client id, not the
-  secret). Non-secret config (marketplace, seller id, region) is **not** stored
-  here — it belongs in the consuming app's env vars.
-
-The secret is **created and owned outside this stack** (see bootstrap below). The
-stack only reads and writes it, so a `sam deploy` can never clobber a
-freshly-rotated value.
-
----
 
 ## Prerequisites
 
@@ -131,8 +74,6 @@ Install dev tooling:
 ```bash
 uv sync
 ```
-
----
 
 ## Setup (once per environment)
 
@@ -192,8 +133,6 @@ once Amazon's 7-day grace window ends.
   logs in CloudWatch: `EXPIRY → rotate → NEW_SECRET → stage → verify → promote`,
   with your application continuing to work off the new value.
 
----
-
 ## Deployment config
 
 `samconfig.toml` holds the shared, get-them-wrong-once defaults (capabilities,
@@ -231,8 +170,6 @@ Vendoring this service into an existing monorepo? Copy
 pointing at the service's path (and use it as the `working-directory` of the
 build and deploy steps), and scope `on.push.paths` to that path.
 
----
-
 ## Local development
 
 ```bash
@@ -242,3 +179,77 @@ uv run ruff check .           # lint
 uvx ty check                  # type-check
 sam validate --lint           # validate the template
 ```
+
+## FAQs
+
+### Why a single queue
+
+Amazon delivers **both** notification types (`EXPIRY` and `NEW_SECRET`) to a
+**single subscribed destination**. Using one queue with a Lambda that dispatches
+on `notificationType` keeps the whole two-phase rotation state machine in one
+place. Splitting into two queues would force two destinations, two
+subscriptions, and two Lambdas for one logical workflow — more moving parts, no
+benefit.
+
+### Why the DLQ exists (and our reliability backstop)
+
+The queue has a **dead-letter queue**. If the Lambda fails to process a
+notification `maxReceiveCount` times — for example, a newly rotated secret fails
+verification — the message lands in the DLQ instead of being retried forever or
+silently dropped. A CloudWatch alarm on DLQ depth then pages a human.
+
+We deliberately **do not** run a scheduled "safety-net" that polls for a missed
+rotation. That would guard against a lost notification — but SP-API → SQS
+delivery is reliable AWS-to-AWS delivery, and Amazon **also emails multiple
+advance reminders** before the 180-day deadline. So our backstop is layered:
+
+| Failure | Caught by |
+|---|---|
+| Notification processed but failed (e.g. verify failure) | **DLQ + DLQ alarm** |
+| Lambda raised an unexpected error | **Lambda error alarm** |
+| Notification never arrived at all (very unlikely) | **Amazon's reminder emails** (human tier) |
+
+**Accepted residual risk:** if a notification were ever lost *and* every Amazon
+reminder email ignored, a rotation could be missed. Given the layered backstop,
+that is an accepted risk, not an ignored one.
+
+### One app per deployment (and how agencies use it)
+
+An Amazon selling **business registers one SP-API application** = one
+`client_id` + one client secret. Many of its selling accounts and marketplaces
+can authorize that same app, but the only thing that rotates is **the app's
+client secret**. So the natural unit is **one app**, and **one deployment of
+this service manages one app**.
+
+**Agencies** fall into two cases, both of which stay "one app per deployment":
+
+- **Agency owns one public/solution-provider app** that all its clients
+  authorize → deploy this service **once**; a single rotation propagates to
+  every client automatically (they share one secret).
+- **Each client has its own app** → deploy **one instance per app** (typically
+  one per client/environment), each with its own secret and its own queue.
+
+There is intentionally no multi-app mode — running multiple apps in one account
+just means deploying the stack more than once (different `Stage`/`stack_name`).
+
+### The secret
+
+- **Name:** `sp-api/{stage}/lwa-credentials` (e.g. `sp-api/prod/lwa-credentials`)
+- **Shape:**
+
+  ```json
+  {
+    "client_id": "amzn1.application-oa2-client...",
+    "client_secret": "amzn1.oa2-cs.v1...",
+    "refresh_token": "Atzr|..."
+  }
+  ```
+
+- Only `client_secret` is rotated; `client_id` and `refresh_token` are carried
+  through unchanged (the refresh token is bound to the client id, not the
+  secret). Non-secret config (marketplace, seller id, region) is **not** stored
+  here — it belongs in the consuming app's env vars.
+
+The secret is **created and owned outside this stack** (see bootstrap above). The
+stack only reads and writes it, so a `sam deploy` can never clobber a
+freshly-rotated value.

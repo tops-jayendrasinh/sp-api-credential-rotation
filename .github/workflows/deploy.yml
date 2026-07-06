@@ -22,6 +22,11 @@ env:
 
 jobs:
   deploy:
+    # Deploy is opt-in: set repository variable DEPLOY_ENABLED=true to enable it.
+    # Left unset in this template and in freshly-generated repos, so nothing
+    # deploys by accident. Enabling is a Settings change, not a file edit, so
+    # pulling template updates never conflicts.
+    if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

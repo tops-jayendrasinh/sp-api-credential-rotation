@@ -203,9 +203,19 @@ S3 resolution, changeset confirmation). The only per-adopter values are
 
 ## CI/CD (GitHub Actions)
 
-This repo ships an active deploy workflow at `.github/workflows/deploy.yml`. It
-runs `sam build` + `sam deploy` on a push to `main` (or manual dispatch). Before
-using it, set:
+This repo ships a deploy workflow at `.github/workflows/deploy.yml` that runs
+`sam build` + `sam deploy` on a push to `main` (or manual dispatch).
+
+**Deployment is opt-in.** The workflow does nothing until you enable it, so a
+freshly-created repo never deploys by accident. Enable it by setting a repository
+variable `DEPLOY_ENABLED` to `true`:
+
+- **UI:** Settings → Secrets and variables → Actions → Variables → new variable
+  `DEPLOY_ENABLED` = `true`
+- **CLI:** `gh variable set DEPLOY_ENABLED --body true`
+
+Enabling is a Settings change, not a file edit, so pulling template updates never
+conflicts. Then also set:
 
 - repository **secrets** `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
 - `ALERT_EMAIL` (a workflow `env:` variable — edit it in-file)

@@ -1,0 +1,191 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform:
+  - AWS::LanguageExtensions
+  - AWS::Serverless-2016-10-31
+Description: |
+  Automatic rotation of an Amazon SP-API (Login with Amazon) client secret.
+  Event-driven: Amazon delivers rotation notifications to an SQS queue; a Lambda
+  rotates the secret and stores it in AWS Secrets Manager. The secret itself is
+  bootstrapped out-of-band and referenced here by name.
+
+Parameters:
+  Stage:
+    Type: String
+    Description: Deployment stage; selects the secret name sp-api/{Stage}/lwa-credentials
+  AlertEmail:
+    Type: String
+    AllowedPattern: ".+@.+"
+    Description: Email subscribed to the alert topic (Lambda errors, DLQ depth)
+  SpApiBaseUrl:
+    Type: String
+    Default: https://sellingpartnerapi-na.amazon.com
+    Description: SP-API host (override for eu/fe regions)
+  LwaTokenUrl:
+    Type: String
+    Default: https://api.amazon.com/auth/o2/token
+    Description: Login with Amazon token endpoint
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures:
+      - x86_64
+    Timeout: 30
+    MemorySize: 256
+    LoggingConfig:
+      LogFormat: JSON
+    Layers:
+      - !Ref CommonLayer
+
+Resources:
+  # region Client Secret Rotation
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      Description: Shared rotation code + httpx dependency
+      ContentUri: ./layers/common_layer
+      CompatibleRuntimes:
+        - python3.13
+      LicenseInfo: MIT
+    Metadata:
+      BuildMethod: python3.13
+
+  # Single standard queue: Amazon delivers BOTH rotation notification types
+  # (EXPIRY and NEW_SECRET) to one subscribed destination. FIFO is not used —
+  # SP-API notification destinations require a standard queue, and the events are
+  # low-volume and idempotent.
+  ClientSecretRotationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600 # 14 days
+      VisibilityTimeout: 180 # >= 6x the Lambda timeout
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ClientSecretRotationDLQ.Arn
+        maxReceiveCount: 5
+
+  # A message here means a rotation notification failed to process (e.g. the new
+  # secret failed verification). The DLQ preserves it for inspection instead of
+  # dropping it, and its alarm pages a human.
+  ClientSecretRotationDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600 # 14 days
+
+  # Let the SP-API notifications service account deliver to our queue.
+  ClientSecretRotationQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ClientSecretRotationQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSPAPINotifications
+            Effect: Allow
+            Principal:
+              AWS: "437568002678"
+            Action:
+              - sqs:SendMessage
+              - sqs:GetQueueAttributes
+            Resource: !GetAtt ClientSecretRotationQueue.Arn
+
+  ClientSecretRotationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Rotates the SP-API client secret in response to Amazon notifications
+      CodeUri: lambdas/rotate_client_secret/
+      Handler: lambda_function.lambda_handler
+      Events:
+        Notifications:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ClientSecretRotationQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+      Environment:
+        Variables:
+          SECRET_NAME: !Sub "sp-api/${Stage}/lwa-credentials"
+          SP_API_BASE_URL: !Ref SpApiBaseUrl
+          LWA_TOKEN_URL: !Ref LwaTokenUrl
+      Policies:
+        - Statement:
+            - Sid: ManageRotationSecret
+              Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+                - secretsmanager:PutSecretValue
+                - secretsmanager:DescribeSecret
+                - secretsmanager:ListSecretVersionIds
+                - secretsmanager:UpdateSecretVersionStage
+              Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:sp-api/${Stage}/lwa-credentials-*"
+        - SQSPollerPolicy:
+            QueueName: !GetAtt ClientSecretRotationQueue.QueueName
+
+  # region Alerting
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: SP-API credential rotation alerts
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  ClientSecretRotationFunctionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Client-secret rotation Lambda reported an error
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ClientSecretRotationFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  ClientSecretRotationDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A rotation notification failed and landed in the DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ClientSecretRotationDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+  # endregion
+  # endregion
+
+Outputs:
+  NotificationQueueArn:
+    Description: ARN of the notification queue — pass to subscribe_notifications.py
+    Value: !GetAtt ClientSecretRotationQueue.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}:NotificationQueueArn"
+
+  NotificationQueueUrl:
+    Description: URL of the notification queue
+    Value: !Ref ClientSecretRotationQueue
+
+  SecretName:
+    Description: Name of the Secrets Manager secret this stack rotates
+    Value: !Sub "sp-api/${Stage}/lwa-credentials"
+    Export:
+      Name: !Sub "${AWS::StackName}:SecretName"

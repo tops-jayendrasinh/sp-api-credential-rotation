@@ -1,0 +1,43 @@
+[project]
+name = "sp-api-credential-rotation"
+version = "0.1.0"
+description = "Automatic rotation of an Amazon SP-API (Login with Amazon) client secret via AWS Secrets Manager"
+readme = "README.md"
+requires-python = ">=3.13"
+
+# Runtime dependencies. These are installed into the Lambda layer from
+# layers/common_layer/requirements.txt at `sam build` time. boto3/botocore are
+# NOT listed here because the Lambda runtime already provides them; they live in
+# the dev group so local scripts and the type checker can see them.
+dependencies = [
+    "httpx>=0.28.1",
+    "httpx-retries>=0.4.5",
+]
+
+[dependency-groups]
+dev = [
+    "boto3>=1.40.26",
+    "boto3-stubs[secretsmanager,sns,sqs]>=1.40.26",
+    "cfn-lint[graph]>=1.39.1",
+    "ruff>=0.9.0",
+    "ty",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, isort, pyupgrade, bugbear, simplify
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+# The layer package and the Lambda's own sibling modules are first-party.
+known-first-party = ["common_layer", "config", "sp_api", "secrets_manager"]
+
+[tool.ty.environment]
+python-version = "3.13"
+# Modules are importable at runtime from two roots: the layer package
+# (`common_layer`) and the Lambda's own directory (its sibling modules). Add both
+# so the type checker resolves them locally too.
+extra-paths = ["layers/common_layer", "lambdas/rotate_client_secret"]

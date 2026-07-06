@@ -1,0 +1,12 @@
+# SAM build artifacts
+.aws-sam/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Tooling caches
+.ruff_cache/
+.ty_cache/
+.mypy_cache/

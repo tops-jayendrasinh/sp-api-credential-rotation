@@ -1,0 +1,15 @@
+# SAM deploy defaults. The stable, get-them-wrong-once values (capabilities,
+# s3 resolution, changeset confirmation) are shared across every adopter. The
+# per-adopter values — stack_name, region, and the Stage parameter — are the
+# only things you normally change (or override on the CLI: `--region`,
+# `--parameter-overrides Stage=prod`). No secrets belong in this file.
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "sp-api-credential-rotation"
+region = "us-east-1"
+resolve_s3 = true
+s3_prefix = "sp-api-credential-rotation"
+capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND CAPABILITY_NAMED_IAM"
+confirm_changeset = true
+parameter_overrides = "Stage=\"dev\""

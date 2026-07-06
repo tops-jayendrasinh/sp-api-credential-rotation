@@ -1,0 +1,55 @@
+# Deploys the SP-API credential rotation stack.
+#
+# Before the first deploy: set ALERT_EMAIL below, add the AWS credential secrets,
+# and run the one-time bootstrap (scripts/bootstrap_secret.py). After the first
+# deploy, run the one-time subscribe step (scripts/subscribe_notifications.py).
+# See the README "Setup" section.
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Deployment stage
+        default: prod
+  push:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  STACK_NAME: sp-api-credential-rotation
+  ALERT_EMAIL: you@example.com # address subscribed to the alert topic — set this before deploying
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up SAM
+        uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Build
+        run: sam build
+
+      - name: Deploy
+        run: |
+          sam deploy \
+            --stack-name "$STACK_NAME" \
+            --resolve-s3 \
+            --s3-prefix "$STACK_NAME" \
+            --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset \
+            --no-confirm-changeset \
+            --parameter-overrides \
+              Stage="${{ inputs.stage || 'prod' }}" \
+              AlertEmail="${{ env.ALERT_EMAIL }}"

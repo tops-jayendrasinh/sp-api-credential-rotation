@@ -1,0 +1,234 @@
+# SP-API Credential Rotation
+
+A self-contained, reusable microservice that **automatically rotates an Amazon
+SP-API (Login with Amazon) client secret** before it expires, and stores the
+current value in AWS Secrets Manager for other services to read.
+
+Amazon requires the LWA **client secret** to be rotated every **180 days**. This
+service does it automatically and unattended, so no human has to remember.
+
+---
+
+## What it does
+
+Amazon's rotation is an asynchronous, two-phase conversation over a single SQS
+queue:
+
+```
+                          ┌──────────────────────────── AWS ────────────────────────────┐
+   Amazon SP-API          │                                                              │
+       │                  │   ClientSecretRotationQueue          Secrets Manager         │
+       │  1. EXPIRY  ─────────────►  (standard SQS)                sp-api/{stage}/         │
+       │                  │            │                           lwa-credentials        │
+       │                  │            ▼                                                   │
+       │            RotateClientSecretFunction                                            │
+       │  ◄──── 2. rotateApplicationClientSecret                                          │
+       │                  │            │                                                   │
+       │  3. NEW_SECRET ──────────►    │  stage AWSPENDING → verify → promote AWSCURRENT   │
+       │                  │            └──────────────────────────►                       │
+                          └──────────────────────────────────────────────────────────────┘
+```
+
+1. **EXPIRY notification** — Amazon warns us ahead of the deadline. The Lambda
+   calls `rotateApplicationClientSecret`.
+2. **NEW_SECRET notification** — Amazon generates the new secret and delivers it.
+   The Lambda **stages** it as `AWSPENDING`, **verifies** it with a token
+   exchange, then **promotes** it to `AWSCURRENT` (the old one becomes
+   `AWSPREVIOUS`, which Amazon keeps valid for a 7-day grace window).
+
+Because consumers only ever read `AWSCURRENT`, and it is not moved until the new
+secret is proven to work, **there is no outage window**.
+
+---
+
+## Why a single queue
+
+Amazon delivers **both** notification types (`EXPIRY` and `NEW_SECRET`) to a
+**single subscribed destination**. Using one queue with a Lambda that dispatches
+on `notificationType` keeps the whole two-phase rotation state machine in one
+place. Splitting into two queues would force two destinations, two
+subscriptions, and two Lambdas for one logical workflow — more moving parts, no
+benefit.
+
+## Why the DLQ exists (and our reliability backstop)
+
+The queue has a **dead-letter queue**. If the Lambda fails to process a
+notification `maxReceiveCount` times — for example, a newly rotated secret fails
+verification — the message lands in the DLQ instead of being retried forever or
+silently dropped. A CloudWatch alarm on DLQ depth then pages a human.
+
+We deliberately **do not** run a scheduled "safety-net" that polls for a missed
+rotation. That would guard against a lost notification — but SP-API → SQS
+delivery is reliable AWS-to-AWS delivery, and Amazon **also emails multiple
+advance reminders** before the 180-day deadline. So our backstop is layered:
+
+| Failure | Caught by |
+|---|---|
+| Notification processed but failed (e.g. verify failure) | **DLQ + DLQ alarm** |
+| Lambda raised an unexpected error | **Lambda error alarm** |
+| Notification never arrived at all (very unlikely) | **Amazon's reminder emails** (human tier) |
+
+**Accepted residual risk:** if a notification were ever lost *and* every Amazon
+reminder email ignored, a rotation could be missed. Given the layered backstop,
+that is an accepted risk, not an ignored one.
+
+---
+
+## One app per deployment (and how agencies use it)
+
+An Amazon selling **business registers one SP-API application** = one
+`client_id` + one client secret. Many of its selling accounts and marketplaces
+can authorize that same app, but the only thing that rotates is **the app's
+client secret**. So the natural unit is **one app**, and **one deployment of
+this service manages one app**.
+
+**Agencies** fall into two cases, both of which stay "one app per deployment":
+
+- **Agency owns one public/solution-provider app** that all its clients
+  authorize → deploy this service **once**; a single rotation propagates to
+  every client automatically (they share one secret).
+- **Each client has its own app** → deploy **one instance per app** (typically
+  one per client/environment), each with its own secret and its own queue.
+
+There is intentionally no multi-app mode — running multiple apps in one account
+just means deploying the stack more than once (different `Stage`/`stack_name`).
+
+---
+
+## The secret
+
+- **Name:** `sp-api/{stage}/lwa-credentials` (e.g. `sp-api/prod/lwa-credentials`)
+- **Shape:**
+  ```json
+  {
+    "client_id": "amzn1.application-oa2-client...",
+    "client_secret": "amzn1.oa2-cs.v1...",
+    "refresh_token": "Atzr|..."
+  }
+  ```
+- Only `client_secret` is rotated; `client_id` and `refresh_token` are carried
+  through unchanged (the refresh token is bound to the client id, not the
+  secret). Non-secret config (marketplace, seller id, region) is **not** stored
+  here — it belongs in the consuming app's env vars.
+
+The secret is **created and owned outside this stack** (see bootstrap below). The
+stack only reads and writes it, so a `sam deploy` can never clobber a
+freshly-rotated value.
+
+---
+
+## Prerequisites
+
+- **AWS CLI** configured with credentials for the target account/region.
+- **AWS SAM CLI** (`sam --version`).
+- **[uv](https://docs.astral.sh/uv/)** for Python tooling (no plain `pip`).
+- A registered **SP-API application** whose `client_id`, current `client_secret`,
+  and `refresh_token` you have on hand.
+- Python 3.13 (uv will fetch it if missing).
+
+Install dev tooling:
+
+```bash
+uv sync
+```
+
+---
+
+## Setup (once per environment)
+
+```bash
+# 1. Bootstrap + seed the secret (its value is never in the template).
+uv run python scripts/bootstrap_secret.py \
+    --stage prod --region us-east-1 \
+    --client-id  amzn1.application-oa2-client.xxx \
+    --client-secret amzn1.oa2-cs.v1.xxx \
+    --refresh-token 'Atzr|...'
+
+# 2. Build & deploy the stack.
+sam build
+sam deploy --parameter-overrides Stage=prod AlertEmail=you@example.com
+
+# 3. Subscribe the app's rotation notifications to the stack's queue.
+#    Get the queue ARN from the stack output:
+QUEUE_ARN=$(aws cloudformation describe-stacks \
+    --stack-name sp-api-credential-rotation \
+    --query "Stacks[0].Outputs[?OutputKey=='NotificationQueueArn'].OutputValue" \
+    --output text)
+
+uv run python scripts/subscribe_notifications.py \
+    --stage prod --region us-east-1 --queue-arn "$QUEUE_ARN"
+```
+
+After that it is hands-off: Amazon warns before expiry → SQS → rotate → stage →
+verify → promote.
+
+### When do I re-run `subscribe_notifications.py`?
+
+**Once per environment.** The subscription lives inside Amazon's SP-API (not in
+your stack), so ordinary `sam deploy`s never affect it. Re-run it only when:
+
+- Setting up a **new environment** (dev/staging/prod), or
+- The SQS **queue's ARN changed** (a rare queue *replacement*).
+
+The script is idempotent and self-correcting: re-running always ensures the
+**current** queue is subscribed. It does **not** delete a stale destination that
+points at an old ARN — that destination is inert (points at a dead queue) and
+harmless.
+
+### 4. Point your application at the secret
+
+Your consuming application must read the client secret from
+`sp-api/{stage}/lwa-credentials` (key `client_secret`) at runtime — for example
+via the AWS SDK `GetSecretValue` — instead of holding a hard-coded copy, and its
+role needs `secretsmanager:GetSecretValue` on that secret's ARN. Otherwise, when
+this service rotates the secret, your app keeps using the old value and breaks
+once Amazon's 7-day grace window ends.
+
+### 5. Verify
+
+- `aws secretsmanager get-secret-value --secret-id sp-api/prod/lwa-credentials`
+  returns the current credentials.
+- Trigger a rotation (Seller Central → "Rotate secret") and watch the Lambda
+  logs in CloudWatch: `EXPIRY → rotate → NEW_SECRET → stage → verify → promote`,
+  with your application continuing to work off the new value.
+
+---
+
+## Deployment config
+
+`samconfig.toml` holds the shared, get-them-wrong-once defaults (capabilities,
+S3 resolution, changeset confirmation). The only per-adopter values are
+`stack_name`, `region`, and `Stage`. No secrets live in it. `AlertEmail` is a
+**required** parameter (there is no default) — pass it on every deploy.
+
+## CI/CD (GitHub Actions)
+
+This repo ships an active deploy workflow at `.github/workflows/deploy.yml`. It
+runs `sam build` + `sam deploy` on a push to `main` (or manual dispatch). Before
+using it, set:
+
+- repository **secrets** `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
+- `ALERT_EMAIL` (a workflow `env:` variable — edit it in-file)
+- the region, if you don't deploy to `us-east-1`
+
+It does **not** run the one-time bootstrap/subscribe steps — those stay manual
+(see Setup above).
+
+### Embedding this service in another repository
+
+Vendoring this service into an existing monorepo? Copy
+`.github/workflows/deploy.yml` into that repo, add a `SERVICE_DIR` env value
+pointing at the service's path (and use it as the `working-directory` of the
+build and deploy steps), and scope `on.push.paths` to that path.
+
+---
+
+## Local development
+
+```bash
+uv sync                       # install dev tooling
+uv run ruff format .          # format
+uv run ruff check .           # lint
+uvx ty check                  # type-check
+sam validate --lint           # validate the template
+```

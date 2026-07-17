@@ -9,7 +9,10 @@ from common_layer.errors import LWATokenError
 # Scope that authorizes rotateApplicationClientSecret. Singular "credential" —
 # LWA rejects the plural with invalid_scope.
 ROTATION_SCOPE: Final = "sellingpartnerapi::client_credential:rotation"
-# Scope that authorizes createDestination / createSubscription.
+# Grantless notifications scope. Authorizes the destination operations; notably it
+# does NOT authorize createSubscription, which needs the role tied to the
+# notification type. Used here to prove a rotated secret works (see
+# verify_credentials) rather than to subscribe anything.
 NOTIFICATIONS_SCOPE: Final = "sellingpartnerapi::notifications"
 
 

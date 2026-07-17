@@ -2,8 +2,8 @@
 #
 # Before the first deploy: set ALERT_EMAIL below, add the AWS credentials secrets,
 # and run the one-time bootstrap (scripts/bootstrap_secret.py). After the first
-# deploy, run the one-time subscribe step (scripts/subscribe_notifications.py).
-# See the README "Setup" section.
+# deploy, register the queue in the Developer Console — a manual step; it is the
+# only path Amazon documents. See the README "Setup" section.
 name: Deploy
 
 on:

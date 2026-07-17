@@ -67,6 +67,9 @@ secret is proven to work, **there is no outage window**.
 - **[uv](https://docs.astral.sh/uv/)** for Python tooling (no plain `pip`).
 - A registered **SP-API application** whose `client_id`, current `client_secret`,
   and `refresh_token` you have on hand.
+- Access to the **Developer Console** on the Solution Provider Portal — the queue
+  registration (step 4) can only be done there. If you don't have it, someone who
+  does must perform that one step.
 - Python 3.13 (uv will fetch it if missing).
 
 Install dev tooling:
@@ -89,34 +92,77 @@ uv run python scripts/bootstrap_secret.py \
 sam build
 sam deploy --parameter-overrides Stage=prod AlertEmail=you@example.com
 
-# 3. Subscribe the app's rotation notifications to the stack's queue.
-#    Get the queue ARN from the stack output:
-QUEUE_ARN=$(aws cloudformation describe-stacks \
+# 3. Print the queue ARN — you need it for the console step below.
+aws cloudformation describe-stacks \
     --stack-name sp-api-credentials-rotation \
     --query "Stacks[0].Outputs[?OutputKey=='NotificationQueueArn'].OutputValue" \
-    --output text)
-
-uv run python scripts/subscribe_notifications.py \
-    --stage prod --region us-east-1 --queue-arn "$QUEUE_ARN"
+    --output text
 ```
 
-After that it is hands-off: Amazon warns before expiry → SQS → rotate → stage →
-verify → promote.
+### 4. Register the queue in the Developer Console (manual)
 
-### When do I re-run `subscribe_notifications.py`?
+**This step is a console click-through, not a script**, and it is what actually
+arms rotation. Until it is done the stack is just an idle queue Amazon has never
+been told about.
 
-**Once per environment.** The subscription lives inside Amazon's SP-API (not in
-your stack), so ordinary `sam deploy`s never affect it. Re-run it only when:
+These three clicks are the entire step:
 
-- Setting up a **new environment** (dev/staging/prod), or
-- The SQS **queue's ARN changed** (a rare queue *replacement*).
+1. Sign in to the **Solution Provider Portal** and open the **Developer Console**.
+2. Select **Notification Preferences** and find this application.
+3. In the **Application Client Secret Expiry** row, select the queue ARN printed
+   by step 3 above.
 
-The script is idempotent and self-correcting: re-running always ensures the
-**current** queue is subscribed. It does **not** delete a stale destination that
-points at an old ARN — that destination is inert (points at a dead queue) and
-harmless.
+One row is all Amazon documents, and one queue receives *both* rotation
+notification types — the new secret is delivered to the same queue the expiry
+warning came from. If the console happens to show a separate row for the new
+secret, point it at this same ARN: the Lambda dispatches on `notificationType`
+and expects both phases on one queue.
 
-### 4. Point your application at the secret
+That is Step 2 of Amazon's
+[Set up credential rotation notifications](https://developer-docs.amazon.com/sp-api/docs/set-up-credential-rotation-notifications)
+tutorial. **You do not need to work through the rest of it** — the link is the
+source of truth for what these clicks do, not extra work:
+
+- Its **Step 1** (grant SP-API permission to write to your SQS queue) is already
+  done by this stack: the queue policy allows principal `437568002678` to
+  `SendMessage`/`GetQueueAttributes`.
+- Its **Step 3** (listen for expiring credentials) is what this stack's Lambda
+  does.
+
+**Once per environment.** The registration lives inside Amazon's SP-API, not in
+your stack, so ordinary `sam deploy`s never affect it. Redo it only for a new
+environment, or if the queue is ever *replaced* and its ARN changes.
+
+#### Why this is not automated
+
+The `APPLICATION_OAUTH_CLIENT_SECRET_EXPIRY` and `APPLICATION_OAUTH_CLIENT_NEW_SECRET`
+notification types cannot be subscribed with the credentials this service holds.
+Both `getSubscription` and `createSubscription` return `403 Unauthorized` for
+them — with a grantless token *and* with a selling-partner-authorized
+(refresh-token) one. Amazon's
+[Notifications API guide](https://developer-docs.amazon.com/sp-api/docs/notifications-api-v1-use-case-guide)
+lists those two operations as requiring "the role that is associated with the
+notification type", which no token here carries; neither type appears in the
+[notification type values](https://developer-docs.amazon.com/sp-api/docs/notification-type-values)
+catalog at all; and the tutorial above is the only path Amazon documents — it
+lists Developer Console access as a prerequisite and never mentions the
+Notifications API.
+
+Note what this does *not* establish: a 403 is also what you get for an ordinary
+seller-level type your application lacks the role for, so it is evidence that
+*we* cannot subscribe these types, not proof that no caller can. Reaching for
+"more powerful credentials" does not obviously help either — roles are granted to
+an application in the Developer Console, so any credential able to do this would
+itself have to be minted through the console you were trying to avoid.
+
+(Destination *creation* — `createDestination` — is grantless and does work. It is
+not useful here: Notification Preferences takes the SQS ARN directly and never
+asks for a destination id.)
+
+After the console step it is hands-off: Amazon warns before expiry → SQS →
+rotate → stage → verify → promote.
+
+### 5. Point your application at the secret
 
 Your consuming application must read the client secret from
 `sp-api/{stage}/lwa-credentials` (key `client_secret`) at runtime — for example
@@ -125,7 +171,7 @@ role needs `secretsmanager:GetSecretValue` on that secret's ARN. Otherwise, when
 this service rotates the secret, your app keeps using the old value and breaks
 once Amazon's 7-day grace window ends.
 
-### 5. Verify
+### 6. Verify
 
 - `aws secretsmanager get-secret-value --secret-id sp-api/prod/lwa-credentials`
   returns the current credentials.
@@ -160,8 +206,9 @@ conflicts. Then also set:
 - `ALERT_EMAIL` (a workflow `env:` variable — edit it in-file)
 - the region, if you don't deploy to `us-east-1`
 
-It does **not** run the one-time bootstrap/subscribe steps — those stay manual
-(see Setup above).
+It does **not** run the one-time bootstrap or the Developer Console registration —
+those stay manual (see Setup above). For why the console step has no scripted
+equivalent, see [Why this is not automated](#why-this-is-not-automated).
 
 ### Embedding this service in another repository
 
@@ -184,8 +231,9 @@ sam validate --lint           # validate the template
 
 ### Why a single queue
 
-Amazon delivers **both** notification types (`EXPIRY` and `NEW_SECRET`) to a
-**single subscribed destination**. Using one queue with a Lambda that dispatches
+Amazon delivers **both** notification types (`EXPIRY` and `NEW_SECRET`) to the
+**single queue you register** — the new secret goes to "your preregistered SQS
+queue", the same one the expiry warning came from. Using one queue with a Lambda that dispatches
 on `notificationType` keeps the whole two-phase rotation state machine in one
 place. Splitting into two queues would force two destinations, two
 subscriptions, and two Lambdas for one logical workflow — more moving parts, no

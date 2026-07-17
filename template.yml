@@ -175,7 +175,7 @@ Resources:
 
 Outputs:
   NotificationQueueArn:
-    Description: ARN of the notification queue — pass to subscribe_notifications.py
+    Description: ARN of the notification queue — register this in Notification Preferences
     Value: !GetAtt ClientSecretRotationQueue.Arn
     Export:
       Name: !Sub "${AWS::StackName}:NotificationQueueArn"

@@ -6,8 +6,9 @@ import httpx
 
 from common_layer.errors import LWATokenError
 
-# Scope that authorizes rotateApplicationClientSecret.
-ROTATION_SCOPE: Final = "sellingpartnerapi::client_credentials:rotation"
+# Scope that authorizes rotateApplicationClientSecret. Singular "credential" —
+# LWA rejects the plural with invalid_scope.
+ROTATION_SCOPE: Final = "sellingpartnerapi::client_credential:rotation"
 # Scope that authorizes createDestination / createSubscription.
 NOTIFICATIONS_SCOPE: Final = "sellingpartnerapi::notifications"
 

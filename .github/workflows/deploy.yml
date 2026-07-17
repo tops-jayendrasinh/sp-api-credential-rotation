@@ -31,6 +31,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # `sam build` shells out to a `python3.13` on PATH (template.yml pins that
+      # runtime); GitHub runners only ship 3.12, so without this the build fails
+      # binary validation. uv installs the interpreter from .python-version and
+      # symlinks it into ~/.local/bin, which is already on PATH.
+      # Pinned to an exact release: astral-sh publishes no moving major tag past
+      # v7, so `@v8` does not resolve.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.3.2
+
+      - name: Set up Python
+        run: uv python install
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
         with:

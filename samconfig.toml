@@ -6,10 +6,10 @@
 version = 0.1
 
 [default.deploy.parameters]
-stack_name = "sp-api-credential-rotation"
+stack_name = "sp-api-credentials-rotation"
 region = "us-east-1"
 resolve_s3 = true
-s3_prefix = "sp-api-credential-rotation"
+s3_prefix = "sp-api-credentials-rotation"
 capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND CAPABILITY_NAMED_IAM"
 confirm_changeset = true
 parameter_overrides = "Stage=\"dev\""

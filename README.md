@@ -1,4 +1,4 @@
-# SP-API Credential Rotation
+# SP-API Credentials Rotation
 
 A self-contained, reusable microservice that **automatically rotates an Amazon
 SP-API (Login with Amazon) client secret** before it expires, and stores the
@@ -92,7 +92,7 @@ sam deploy --parameter-overrides Stage=prod AlertEmail=you@example.com
 # 3. Subscribe the app's rotation notifications to the stack's queue.
 #    Get the queue ARN from the stack output:
 QUEUE_ARN=$(aws cloudformation describe-stacks \
-    --stack-name sp-api-credential-rotation \
+    --stack-name sp-api-credentials-rotation \
     --query "Stacks[0].Outputs[?OutputKey=='NotificationQueueArn'].OutputValue" \
     --output text)
 

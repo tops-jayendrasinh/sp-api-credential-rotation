@@ -126,7 +126,7 @@ Resources:
   AlertTopic:
     Type: AWS::SNS::Topic
     Properties:
-      DisplayName: SP-API credential rotation alerts
+      DisplayName: SP-API credentials rotation alerts
 
   AlertEmailSubscription:
     Type: AWS::SNS::Subscription

@@ -6,7 +6,7 @@ after the stack is deployed (the queue ARN comes from the stack's output):
 
     uv run python scripts/subscribe_notifications.py \
         --stage prod --region us-east-1 \
-        --queue-arn arn:aws:sqs:us-east-1:123456789012:sp-api-credential-rotation-...
+        --queue-arn arn:aws:sqs:us-east-1:123456789012:sp-api-credentials-rotation-...
 
 Idempotent and self-correcting: re-running ensures the CURRENT queue is
 subscribed even if the queue's ARN changed. A stale destination pointing at an
@@ -153,7 +153,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--payload-version", default=DEFAULT_PAYLOAD_VERSION)
     parser.add_argument(
         "--destination-name",
-        default="sp-api-credential-rotation",
+        default="sp-api-credentials-rotation",
         help="Human-readable name for the SP-API destination",
     )
     return parser.parse_args()

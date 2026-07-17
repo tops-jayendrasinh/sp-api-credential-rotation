@@ -1,4 +1,4 @@
-"""SP-API application-credential notification parsing.
+"""SP-API application-credentials notification parsing.
 
 Amazon delivers two notification types to the subscribed SQS queue during a
 rotation. Each SQS message body is a JSON envelope of the shape:

@@ -656,7 +656,7 @@ wheels = [
 ]
 
 [[package]]
-name = "sp-api-credential-rotation"
+name = "sp-api-credentials-rotation"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

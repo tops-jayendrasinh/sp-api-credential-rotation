@@ -1,4 +1,4 @@
-"""The SP-API credential set — a pure value object with no I/O."""
+"""The SP-API credentials set — a pure value object with no I/O."""
 
 import json
 from dataclasses import dataclass, replace

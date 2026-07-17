@@ -1,5 +1,5 @@
 [project]
-name = "sp-api-credential-rotation"
+name = "sp-api-credentials-rotation"
 version = "0.1.0"
 description = "Automatic rotation of an Amazon SP-API (Login with Amazon) client secret via AWS Secrets Manager"
 readme = "README.md"
